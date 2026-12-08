@@ -1,10 +1,10 @@
 import type { ReactElement } from 'react';
 import * as React from 'react';
 import { Children } from 'react';
-import { processColor } from 'react-native';
 
 import extractOpacity from './extractOpacity';
 import extractTransform from './extractTransform';
+import { processColorCached } from './extractBrush';
 import type { TransformProps } from './types';
 import type { StopProps } from '../../elements/Stop';
 import units from '../units';
@@ -79,7 +79,7 @@ export default function extractGradient(
       },
     } = childArray[i];
     const offsetNumber = percentToFloat(offset || 0);
-    const color = stopColor && processColor(stopColor);
+    const color = stopColor && processColorCached(stopColor);
     if (typeof color !== 'number' || isNaN(offsetNumber)) {
       console.warn(
         `"${String(

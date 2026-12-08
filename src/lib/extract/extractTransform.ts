@@ -2,6 +2,7 @@ import type { TransformsStyle } from 'react-native';
 import { append, appendTransform, identity, reset, toArray } from '../Matrix2D';
 import { parse } from './transform';
 import { parse as parseTransformSvgToRnStyle } from './transformToRn';
+import { createExtractCache } from './cache';
 import type {
   ColumnMajorTransformMatrix,
   NumberProp,
@@ -13,6 +14,18 @@ export type TransformsStyleArray = Exclude<
   TransformsStyle['transform'],
   string
 >;
+
+const transformCache = createExtractCache<string, number[]>();
+
+function parseTransformCached(transform: string) {
+  const cachedTransform = transformCache.get(transform);
+  if (cachedTransform !== undefined) {
+    return cachedTransform.slice();
+  }
+  const parsed = parse(transform);
+  transformCache.set(transform, parsed.slice());
+  return parsed;
+}
 
 function appendTransformProps(props: TransformedProps) {
   const { x, y, originX, originY, scaleX, scaleY, rotation, skewX, skewY } =
@@ -168,12 +181,12 @@ export function transformToMatrix(
           transform as TransformsStyleArray
         );
 
-        const t = parse(stringifiedTransform);
+        const t = parseTransformCached(stringifiedTransform);
         append(t[0], t[3], t[1], t[4], t[2], t[5]);
       }
     } else if (typeof transform === 'string') {
       try {
-        const t = parse(transform);
+        const t = parseTransformCached(transform);
         append(t[0], t[3], t[1], t[4], t[2], t[5]);
       } catch (e) {
         console.error(e);
@@ -196,11 +209,11 @@ export default function extractTransform(
   }
   if (typeof props === 'string') {
     try {
-      const t = parse(props);
+      const t = parseTransformCached(props);
       return [t[0], t[3], t[1], t[4], t[2], t[5]];
     } catch (e) {
       console.error(e);
-      return identity;
+      return [...identity] as ColumnMajorTransformMatrix;
     }
   }
   // this type is not correct since props can be of type TransformsStyle['transform'] too

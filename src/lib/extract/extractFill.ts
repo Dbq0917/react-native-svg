@@ -13,16 +13,18 @@ const defaultFill = { type: 0, payload: processColor('black') };
 export default function extractFill(
   o: extractedProps,
   props: FillProps,
-  inherited: string[],
+  inherited: string[]
 ) {
   const { fill, fillRule, fillOpacity } = props;
   if (fill != null) {
     inherited.push('fill');
     o.fill =
-      !fill && typeof fill !== 'number' ? defaultFill : extractBrush(fill);
+      !fill && typeof fill !== 'number'
+        ? { ...defaultFill }
+        : extractBrush(fill);
   } else {
     // we want the default value of fill to be black to match the spec
-    o.fill = defaultFill;
+    o.fill = { ...defaultFill };
   }
   if (fillOpacity != null) {
     inherited.push('fillOpacity');
