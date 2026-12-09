@@ -2,6 +2,7 @@ import Shape from './elements/Shape';
 import {
   AstProps,
   camelCase,
+  decodeXmlEntities,
   JsxAST,
   Middleware,
   parse,
@@ -119,6 +120,7 @@ export * from './lib/extract/types';
 
 export {
   camelCase,
+  decodeXmlEntities,
   fetchText,
   parse,
   RNSVGCircle,

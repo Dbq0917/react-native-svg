@@ -4,6 +4,7 @@ import { Component, useEffect, useMemo, useState } from 'react';
 import { fetchText } from './utils/fetchData';
 import type { SvgProps } from './elements/Svg';
 import { tags } from './xmlTags';
+import { decodeXmlEntities } from './lib/xmlEntities';
 
 function missingTag() {
   return null;
@@ -296,7 +297,7 @@ export function parse(source: string, middleware?: Middleware): JsxAST | null {
     }
 
     if (/\S/.test(text)) {
-      children.push(text);
+      children.push(decodeXmlEntities(text));
     }
 
     if (source[i] === '<') {
@@ -467,7 +468,7 @@ export function parse(source: string, middleware?: Middleware): JsxAST | null {
         i += 1;
         allowSpaces();
 
-        value = getAttributeValue();
+        value = decodeXmlEntities(getAttributeValue());
         if (name !== 'id' && !isNaN(+value) && value.trim() !== '') {
           value = +value;
         }
@@ -551,3 +552,4 @@ export function parse(source: string, middleware?: Middleware): JsxAST | null {
   return null;
 }
 export { tags };
+export { decodeXmlEntities } from './lib/xmlEntities';

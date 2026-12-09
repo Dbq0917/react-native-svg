@@ -1,6 +1,7 @@
 import {
   AstProps,
   camelCase,
+  decodeXmlEntities,
   JsxAST,
   Middleware,
   parse,
@@ -32,6 +33,7 @@ export {
 
 export {
   camelCase,
+  decodeXmlEntities,
   fetchText,
   parse,
   SvgAst,
