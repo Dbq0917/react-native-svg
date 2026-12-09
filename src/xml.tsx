@@ -180,16 +180,48 @@ export type Styles = { [property: string]: string };
 
 export function getStyle(string: string): Styles {
   const style: Styles = {};
-  const declarations = string.split(';').filter((v) => v.trim());
-  const { length } = declarations;
-  for (let i = 0; i < length; i++) {
-    const declaration = declarations[i];
-    if (declaration.length !== 0) {
-      const split = declaration.split(':');
-      const property = split[0];
-      const value = split[1];
-      style[camelCase(property.trim())] = value.trim();
+  const declarations: string[] = [];
+  let declarationStart = 0;
+  let quote: string | null = null;
+  let parenthesisDepth = 0;
+
+  // Split on declaration separators only outside quoted strings and url(...)
+  // groups, so data URIs such as `url(data:image/png;base64,....)` stay intact
+  // and a malformed chunk can never make the whole SVG parse fail.
+  for (let i = 0; i <= string.length; i += 1) {
+    const char = string[i];
+    if (quote !== null) {
+      if (char === quote) {
+        quote = null;
+      }
+      continue;
     }
+    if (char === '"' || char === "'") {
+      quote = char;
+    } else if (char === '(') {
+      parenthesisDepth += 1;
+    } else if (char === ')') {
+      if (parenthesisDepth > 0) {
+        parenthesisDepth -= 1;
+      }
+    } else if (char === ';' && parenthesisDepth === 0) {
+      declarations.push(string.slice(declarationStart, i));
+      declarationStart = i + 1;
+    }
+  }
+  declarations.push(string.slice(declarationStart));
+
+  for (const declaration of declarations) {
+    const colonIndex = declaration.indexOf(':');
+    if (colonIndex <= 0) {
+      continue;
+    }
+    const property = declaration.slice(0, colonIndex).trim();
+    const value = declaration.slice(colonIndex + 1).trim();
+    if (property.length === 0 || value.length === 0) {
+      continue;
+    }
+    style[camelCase(property)] = value;
   }
   return style;
 }

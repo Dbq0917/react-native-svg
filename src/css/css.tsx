@@ -12,6 +12,7 @@ import type {
 } from 'react-native-svg';
 import { camelCase, fetchText, parse, SvgAst } from 'react-native-svg';
 import type {
+  AttributeSelector,
   Atrule,
   AtrulePrelude,
   CssNode,
@@ -25,7 +26,7 @@ import type {
 } from 'css-tree';
 import csstree, { List } from 'css-tree';
 import type { Options } from 'css-select';
-import cssSelect from 'css-select';
+import cssSelect, { compile as compileCssSelector } from 'css-select';
 
 const err = console.error.bind(console);
 
@@ -498,11 +499,298 @@ function sortSelectors(selectors: FlatSelectorList) {
   return exec(specs, len).map((s) => s.selector);
 }
 
+/*
+ * Indexed selector matching.
+ *
+ * The previous implementation ran a full css-select document walk for every
+ * selector, so cost grew linearly with both node and rule counts. Selectors
+ * are now compiled once with the same css-select matcher and registered in
+ * buckets derived from the right-most (subject) compound. A single document
+ * walk only evaluates the compiled predicates of candidate rules, keeping the
+ * common case proportional to the number of nodes and actual matches rather
+ * than nodes times rules. The compiled css-select predicate stays the final
+ * arbiter, so match sets are identical to the per-rule queries.
+ */
+
+const ALL_BUCKET = '\0all';
+const ID_BUCKET = 'id:';
+const CLASS_BUCKET = 'class:';
+const TAG_BUCKET = 'tag:';
+const ATTR_BUCKET = 'attr:';
+const COMPOSITE_SEPARATOR = '\u0001';
+
+type CompiledPredicate = (node: XmlAST) => boolean;
+
+interface SelectorPlan {
+  selectorStr: string;
+  predicate: CompiledPredicate;
+  subjectBuckets: string[];
+  requiredAncestorKeys: string[];
+}
+
+function attributeSelectorName(node: CssNode): string | null {
+  const name = (node as AttributeSelector).name as unknown;
+  if (typeof name === 'string') {
+    return name;
+  }
+  if (name && typeof name === 'object' && 'name' in name) {
+    const innerName = (name as { name?: unknown }).name;
+    if (typeof innerName === 'string') {
+      return innerName;
+    }
+  }
+  return null;
+}
+
+function compoundDiscriminatorKeys(compound: CssNode[]): string[] {
+  const keys: string[] = [];
+  for (const node of compound) {
+    switch (node.type) {
+      case 'IdSelector':
+        keys.push(ID_BUCKET + (node as { name: string }).name);
+        break;
+      case 'ClassSelector':
+        keys.push(CLASS_BUCKET + (node as { name: string }).name);
+        break;
+      case 'AttributeSelector': {
+        const name = attributeSelectorName(node);
+        if (name) {
+          keys.push(ATTR_BUCKET + name);
+        }
+        break;
+      }
+      case 'TypeSelector': {
+        const name = (node as { name: string }).name;
+        if (name && name.charAt(name.length - 1) !== '*') {
+          keys.push(TAG_BUCKET + name);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  return keys;
+}
+
+function strongestDiscriminatorKey(keys: string[]): string | undefined {
+  return (
+    keys.find((key) => key.startsWith(ID_BUCKET)) ??
+    keys.find((key) => key.startsWith(CLASS_BUCKET)) ??
+    keys.find((key) => key.startsWith(ATTR_BUCKET)) ??
+    keys.find((key) => key.startsWith(TAG_BUCKET))
+  );
+}
+
+/**
+ * Split a css-tree selector into compounds and the combinators between them.
+ * A WhiteSpace node is the descendant combinator; a Combinator node carries
+ * `>` / `+` / `~`.
+ */
+function splitSelectorCompounds(selector: Selector): {
+  compounds: CssNode[][];
+  combinators: string[];
+} {
+  const compounds: CssNode[][] = [[]];
+  const combinators: string[] = [];
+  selector.children.each((node) => {
+    const lastCompound = compounds[compounds.length - 1];
+    if (node.type === 'WhiteSpace') {
+      if (lastCompound.length > 0) {
+        combinators.push(' ');
+        compounds.push([]);
+      }
+    } else if (node.type === 'Combinator') {
+      const combinator = (node as { name?: string }).name;
+      if (lastCompound.length > 0 && combinator) {
+        combinators.push(combinator);
+        compounds.push([]);
+      }
+    } else {
+      lastCompound.push(node);
+    }
+  });
+  while (compounds.length > 1 && compounds[compounds.length - 1].length === 0) {
+    compounds.pop();
+    combinators.pop();
+  }
+  return { compounds, combinators };
+}
+
+function buildSelectorPlan(
+  flat: FlatSelector,
+  compilePredicate: (selectorStr: string) => CompiledPredicate
+): SelectorPlan {
+  const selectorNode = flat.item.data as Selector;
+  const selectorStr = csstree.generate(selectorNode);
+  const predicate = compilePredicate(selectorStr);
+  const { compounds, combinators } = splitSelectorCompounds(selectorNode);
+  const subject = compounds[compounds.length - 1] ?? [];
+  const subjectBuckets = compoundDiscriminatorKeys(subject);
+
+  // For descendant/child-only selectors every compound before the subject
+  // matches an ancestor of the element. One discriminator key per such
+  // compound is a cheap necessary condition used to narrow candidates; the
+  // compiled predicate still performs the exact match. Sibling combinators
+  // are skipped here because they involve siblings rather than ancestors.
+  const requiredAncestorKeys: string[] = [];
+  const onlyAncestorCombinators = combinators.every(
+    (combinator) => combinator === ' ' || combinator === '>'
+  );
+  if (compounds.length > 1 && onlyAncestorCombinators) {
+    for (const compound of compounds.slice(0, -1)) {
+      const key = strongestDiscriminatorKey(
+        compoundDiscriminatorKeys(compound)
+      );
+      if (key) {
+        requiredAncestorKeys.push(key);
+      }
+    }
+  }
+
+  return { selectorStr, predicate, subjectBuckets, requiredAncestorKeys };
+}
+
+function kebabCaseKey(key: string): string {
+  return key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+}
+
+function elementBucketKeys(
+  element: XmlAST,
+  vocabulary?: Set<string>
+): string[] {
+  const keys: string[] = [];
+  const pushKey = (key: string) => {
+    if (!vocabulary || vocabulary.has(key)) {
+      keys.push(key);
+    }
+  };
+  pushKey(TAG_BUCKET + element.tag);
+  const { props } = element;
+  const id = props.id;
+  if (typeof id === 'string') {
+    pushKey(ID_BUCKET + id);
+  }
+  const className = props.class;
+  if (typeof className === 'string') {
+    for (const name of className.split(/\s+/)) {
+      if (name.length > 0) {
+        pushKey(CLASS_BUCKET + name);
+      }
+    }
+  }
+  // The XML parser camel-cases attribute names (stroke-width -> strokeWidth);
+  // index both forms so attribute-selector buckets stay reachable. The
+  // compiled adapter-backed predicate remains the exact matching authority.
+  for (const key of Object.keys(props)) {
+    pushKey(ATTR_BUCKET + key);
+    if (/[A-Z]/.test(key)) {
+      const kebabKey = kebabCaseKey(key);
+      if (kebabKey !== key) {
+        pushKey(ATTR_BUCKET + kebabKey);
+      }
+    }
+  }
+  return keys;
+}
+
+function matchSelectorsInDocument(
+  document: XmlAST,
+  plans: Array<SelectorPlan | null>,
+  buckets: Map<string, number[]>,
+  keyVocabulary: Set<string>
+): Array<XmlAST[]> {
+  const matches: Array<XmlAST[]> = plans.map(() => []);
+  const ancestorCounts = new Map<string, number>();
+  const ancestorKeys = new Set<string>();
+  const retainKey = (key: string) => {
+    ancestorCounts.set(key, (ancestorCounts.get(key) ?? 0) + 1);
+    ancestorKeys.add(key);
+  };
+  const releaseKey = (key: string) => {
+    const count = (ancestorCounts.get(key) ?? 1) - 1;
+    if (count <= 0) {
+      ancestorCounts.delete(key);
+      ancestorKeys.delete(key);
+    } else {
+      ancestorCounts.set(key, count);
+    }
+  };
+
+  // ancestorKeys contains the root <svg> plus strict ancestors of the current
+  // element. Combinator matching can walk through the root via parent links,
+  // so its keys participate as ancestor keys too.
+  for (const key of elementBucketKeys(document, keyVocabulary)) {
+    retainKey(key);
+  }
+
+  const visit = (element: XmlAST) => {
+    const ownKeys = elementBucketKeys(element, keyVocabulary);
+    const candidates = new Set<number>();
+    const collectBucket = (bucketKey: string) => {
+      const ruleIndices = buckets.get(bucketKey);
+      if (ruleIndices) {
+        for (const ruleIndex of ruleIndices) {
+          candidates.add(ruleIndex);
+        }
+      }
+    };
+    collectBucket(ALL_BUCKET);
+    for (const key of ownKeys) {
+      collectBucket(key);
+      // Composite buckets pair a subject key of this element with an ancestor
+      // anchor key, giving selective lookup for descendant/child rules such as
+      // `.icon-3 path` without scanning every rule sharing the `path` tag.
+      for (const ancestorKey of ancestorKeys) {
+        collectBucket(key + COMPOSITE_SEPARATOR + ancestorKey);
+      }
+    }
+
+    for (const ruleIndex of candidates) {
+      const plan = plans[ruleIndex];
+      if (!plan) {
+        continue;
+      }
+      if (plan.requiredAncestorKeys.some((key) => !ancestorKeys.has(key))) {
+        continue;
+      }
+      if (plan.predicate(element)) {
+        matches[ruleIndex].push(element);
+      }
+    }
+
+    for (const key of ownKeys) {
+      retainKey(key);
+    }
+
+    for (const child of element.children) {
+      if (typeof child === 'object') {
+        visit(child);
+      }
+    }
+
+    for (const key of ownKeys) {
+      releaseKey(key);
+    }
+  };
+
+  for (const child of document.children) {
+    if (typeof child === 'object') {
+      visit(child);
+    }
+  }
+
+  return matches;
+}
+
 const declarationParseProps = {
   context: 'declarationList',
   parseValue: false,
 };
-function CSSStyleDeclaration(ast: XmlAST) {
+function CSSStyleDeclaration(
+  ast: XmlAST,
+  variables: Map<string, string> = new Map()
+) {
   const { props, styles } = ast;
   if (!props.style) {
     props.style = {};
@@ -522,9 +810,13 @@ function CSSStyleDeclaration(ast: XmlAST) {
     declarations.children.each((node) => {
       try {
         const { property, value, important } = node as Declaration;
+        if (typeof property !== 'string') {
+          return;
+        }
         const name = property.trim();
         priority.set(name, important);
-        style[camelCase(name)] = csstree.generate(value).trim();
+        const rawValue = csstree.generate(value).trim();
+        style[camelCase(name)] = resolveVariables(rawValue, variables);
       } catch (styleError) {
         if (
           styleError instanceof Error &&
@@ -549,9 +841,12 @@ interface StyledAST extends XmlAST {
   style: Styles;
   priority: Map<string, boolean | undefined>;
 }
-function initStyle(selectedEl: XmlAST): StyledAST {
+function initStyle(
+  selectedEl: XmlAST,
+  variables: Map<string, string>
+): StyledAST {
   if (!selectedEl.style) {
-    CSSStyleDeclaration(selectedEl);
+    CSSStyleDeclaration(selectedEl, variables);
   }
   return selectedEl as StyledAST;
 }
@@ -593,14 +888,15 @@ const parseProps = {
  * @author modified by: msand <msand@abo.fi>
  */
 
-function extractVariables(stylesheet: CssNode): Map<string, string> {
-  const variables = new Map<string, string>();
-
+function extractVariables(
+  stylesheet: CssNode,
+  variables: Map<string, string> = new Map()
+): Map<string, string> {
   csstree.walk(stylesheet, {
     visit: 'Declaration',
     enter(node) {
       const { property, value } = node as Declaration;
-      if (property.startsWith('--')) {
+      if (typeof property === 'string' && property.startsWith('--')) {
         const variableName = property.trim();
         const variableValue = csstree.generate(value).trim();
         variables.set(variableName, variableValue);
@@ -611,6 +907,11 @@ function extractVariables(stylesheet: CssNode): Map<string, string> {
   return variables;
 }
 
+// Matches var(--name), var(--name, fallback) and one level of nested
+// parentheses inside the fallback (e.g. var(--x, rgb(1, 2, 3))).
+const varReferencePattern =
+  /var\(\s*(--[^,()\s]+)\s*(?:,\s*((?:[^()]+|\([^()]*\))*))?\)/g;
+
 function resolveVariables(
   value: string | CssNode | undefined,
   variables: Map<string, string>
@@ -619,16 +920,29 @@ function resolveVariables(
     return '';
   }
   const valueStr = typeof value === 'string' ? value : csstree.generate(value);
-  return valueStr.replace(
-    /var\((--[^,)]+)(?:,\s*([^)]+))?\)/g,
-    (_, variableName, fallback) => {
-      const resolvedValue = variables.get(variableName);
-      if (resolvedValue !== undefined) {
-        return resolveVariables(resolvedValue, variables);
+  let current = valueStr;
+  // Iterate to resolve chains such as --a: var(--b) and forward references.
+  // The pass cap keeps cyclic variable definitions from overflowing the stack
+  // or aborting the whole stylesheet pass.
+  for (let pass = 0; pass < 32; pass += 1) {
+    let changed = false;
+    const next = current.replace(
+      varReferencePattern,
+      (_match, variableName: string, fallback?: string) => {
+        changed = true;
+        const resolvedValue = variables.get(variableName.trim());
+        if (resolvedValue !== undefined) {
+          return resolvedValue;
+        }
+        return fallback !== undefined ? fallback : '';
       }
-      return fallback ? resolveVariables(fallback, variables) : '';
+    );
+    if (!changed || next === current) {
+      return next;
     }
-  );
+    current = next;
+  }
+  return current;
 }
 
 const propsToResolve = [
@@ -644,8 +958,8 @@ const resolveElementVariables = (
   variables: Map<string, string>
 ) =>
   propsToResolve.forEach((prop) => {
-    const value = element.props[prop] as string;
-    if (value && value.startsWith('var(')) {
+    const value = element.props[prop];
+    if (typeof value === 'string' && value.includes('var(')) {
       element.props[prop] = resolveVariables(value, variables);
     }
   });
@@ -662,7 +976,9 @@ export const inlineStyles: Middleware = function inlineStyles(
   }
 
   const selectors: FlatSelectorList = [];
-  let variables = new Map<string, string>();
+  // Custom properties from every <style/> element share one map so variables
+  // declared in a different block (or after their reference) stay visible.
+  const variables = new Map<string, string>();
 
   for (const element of styleElements) {
     const { children } = element;
@@ -676,7 +992,7 @@ export const inlineStyles: Middleware = function inlineStyles(
       const styleString = children.join('');
       const stylesheet = csstree.parse(styleString, parseProps);
 
-      variables = extractVariables(stylesheet);
+      extractVariables(stylesheet, variables);
       flattenToSelectors(stylesheet, selectors);
     } catch (parseError) {
       console.warn(
@@ -698,47 +1014,124 @@ export const inlineStyles: Middleware = function inlineStyles(
   // stable sort selectors
   const sortedSelectors = sortSelectors(selectorsPseudo).reverse();
 
-  const elementsWithColor = cssSelect(
-    '*[color], *[fill], *[floodColor], *[lightingColor], *[stopColor], *[stroke]',
-    document,
-    cssSelectOpts
-  );
-  for (const element of elementsWithColor) {
-    resolveElementVariables(element, variables);
+  // Compile every selector once with the same css-select matcher used by the
+  // old per-rule queries, and build candidate buckets for the single walk.
+  const compilePredicate = (selectorStr: string): CompiledPredicate =>
+    compileCssSelector(
+      selectorStr,
+      cssSelectOpts
+    ) as unknown as CompiledPredicate;
+
+  const plans: Array<SelectorPlan | null> = sortedSelectors.map((flat) => {
+    try {
+      return buildSelectorPlan(flat, compilePredicate);
+    } catch (compileError) {
+      if (compileError instanceof SyntaxError) {
+        console.warn(
+          'Warning: Syntax error when trying to select \n\n' +
+            csstree.generate(flat.item.data) +
+            '\n\n, skipped. Error details: ' +
+            compileError
+        );
+        return null;
+      }
+      throw compileError;
+    }
+  });
+
+  const buckets = new Map<string, number[]>();
+  const keyVocabulary = new Set<string>([ALL_BUCKET]);
+  plans.forEach((plan, ruleIndex) => {
+    if (!plan) {
+      return;
+    }
+    plan.subjectBuckets.forEach((key) => keyVocabulary.add(key));
+    plan.requiredAncestorKeys.forEach((key) => keyVocabulary.add(key));
+    const registerBucket = (bucketKey: string) => {
+      const bucket = buckets.get(bucketKey);
+      if (bucket) {
+        bucket.push(ruleIndex);
+      } else {
+        buckets.set(bucketKey, [ruleIndex]);
+      }
+    };
+    if (plan.subjectBuckets.length === 0) {
+      registerBucket(ALL_BUCKET);
+    } else if (plan.requiredAncestorKeys.length === 0) {
+      plan.subjectBuckets.forEach(registerBucket);
+    } else {
+      // Register every (subject key x ancestor anchor key) pair so an element
+      // can locate the rule through a direct map lookup instead of scanning a
+      // shared subject bucket (e.g. all `... path` rules).
+      for (const subjectKey of plan.subjectBuckets) {
+        for (const ancestorKey of plan.requiredAncestorKeys) {
+          registerBucket(subjectKey + COMPOSITE_SEPARATOR + ancestorKey);
+        }
+      }
+    }
+  });
+
+  // Resolve var() in presentation attributes in its own traversal. This must
+  // run even when every stylesheet selector was filtered out (for example a
+  // stylesheet that only declares custom properties on :root).
+  if (variables.size > 0) {
+    const resolveAttributeVariables = (node: XmlAST) => {
+      resolveElementVariables(node, variables);
+      for (const child of node.children) {
+        if (typeof child === 'object') {
+          resolveAttributeVariables(child);
+        }
+      }
+    };
+    for (const child of document.children) {
+      if (typeof child === 'object') {
+        resolveAttributeVariables(child);
+      }
+    }
   }
 
-  // match selectors
-  for (const { rule, item } of sortedSelectors) {
-    if (rule === null) {
+  // Match every selector in a single indexed traversal. The compiled
+  // css-select predicates guarantee the same hit sets as the old queries.
+  const matchesByRule =
+    buckets.size === 0
+      ? plans.map(() => [] as XmlAST[])
+      : matchSelectorsInDocument(document, plans, buckets, keyVocabulary);
+
+  // Apply <style/> to matched elements in stable specificity order.
+  for (let ruleIndex = 0; ruleIndex < sortedSelectors.length; ruleIndex += 1) {
+    const flat = sortedSelectors[ruleIndex];
+    const plan = plans[ruleIndex];
+    const { rule } = flat;
+    if (rule === null || !plan) {
       continue;
     }
-    const selectorStr = csstree.generate(item.data);
-    try {
-      // apply <style/> to matched elements
-      const matched = cssSelect(selectorStr, document, cssSelectOpts).map(
-        initStyle
-      );
+    const matched = matchesByRule[ruleIndex].map((element) =>
+      initStyle(element, variables)
+    );
 
-      if (matched.length === 0) {
-        continue;
-      }
-      csstree.walk(rule, {
-        visit: 'Declaration',
-        enter(node: CssNode) {
+    if (matched.length === 0) {
+      continue;
+    }
+    csstree.walk(rule, {
+      visit: 'Declaration',
+      enter(node: CssNode) {
+        try {
           const { property, value, important } = node as Declaration;
-          // existing inline styles have higher priority
-          // no inline styles, external styles,                                    external styles used
-          // inline styles,    external styles same   priority as inline styles,   inline   styles used
-          // inline styles,    external styles higher priority than inline styles, external styles used
+          if (typeof property !== 'string') {
+            return;
+          }
+          // Existing inline styles have higher priority. Priority is tracked
+          // per property with the inline `!important` flag seeded by
+          // CSSStyleDeclaration; rules are visited specificity-descending.
           const name = property.trim();
           const camel = camelCase(name);
-          const val = csstree.generate(value).trim();
+          const rawValue = csstree.generate(value).trim();
+          const val = resolveVariables(rawValue, variables);
           for (const element of matched) {
             const { style, priority } = element;
             const current = priority.get(name);
             if (current === undefined || current < important) {
               priority.set(name, important as boolean);
-              // Handle if value is undefined
               if (val !== undefined) {
                 style[camel] = val;
               } else {
@@ -746,20 +1139,16 @@ export const inlineStyles: Middleware = function inlineStyles(
               }
             }
           }
-        },
-      });
-    } catch (selectError) {
-      if (selectError instanceof SyntaxError) {
-        console.warn(
-          'Warning: Syntax error when trying to select \n\n' +
-            selectorStr +
-            '\n\n, skipped. Error details: ' +
-            selectError
-        );
-        continue;
-      }
-      throw selectError;
-    }
+        } catch (declarationError) {
+          // A single unparseable declaration (e.g. a malformed data URI) must
+          // not discard the whole stylesheet or blank the image.
+          console.warn(
+            'Warning: Failed to apply a CSS declaration, skipped. Error details: ' +
+              declarationError
+          );
+        }
+      },
+    });
   }
 
   return document;
