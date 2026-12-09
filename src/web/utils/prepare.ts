@@ -9,6 +9,9 @@ import { parseTransformProp } from './parseTransform';
 import { resolve } from '../../lib/resolve';
 import { NumberProp } from '../../lib/extract/types';
 import { resolveAssetUri } from '../../lib/resolveAssetUri';
+import SvgTouchableMixin, {
+  isTouchableAttached,
+} from '../../lib/SvgTouchableMixin';
 /**
  * `react-native-svg` supports additional props that aren't defined in the spec.
  * This function replaces them in a spec conforming manner.
@@ -38,6 +41,10 @@ export const prepare = <T extends BaseProps>(
     onPress,
     ...rest
   } = props;
+
+  if (hasTouchableProperty(props) && !isTouchableAttached(self)) {
+    SvgTouchableMixin(self);
+  }
 
   const clean: {
     onStartShouldSetResponder?: (e: GestureResponderEvent) => boolean;

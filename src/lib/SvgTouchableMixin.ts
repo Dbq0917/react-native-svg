@@ -207,6 +207,7 @@ interface TouchableInstance {
     pageY: number;
     locationX: number;
     locationY: number;
+    identifier?: string | number;
   } | null;
   _remeasureMetricsOnActivation: () => void;
   _handleQueryLayout: MeasureCallback;
@@ -216,6 +217,9 @@ interface TouchableInstance {
   _cancelLongPressDelayTimeout: () => void;
   _isHighlight: (state: State) => boolean;
   _savePressInLocation: (e: GestureResponderEvent) => void;
+  _getTouch: (
+    nativeEvent: NativeTouchEvent
+  ) => NativeTouchEvent | NativeTouchEvent['touches'][number];
   _getDistanceBetweenPoints: (
     aX: number,
     aY: number,
@@ -287,7 +291,10 @@ const SvgTouchableMixin = {
   ) {
     const { onResponderGrant } = this.props;
     if (onResponderGrant) {
-      return onResponderGrant(e);
+      // Chain the caller's handler instead of returning early: the
+      // internal press state machine must keep running so onPress and
+      // the highlight callbacks stay in sync.
+      onResponderGrant(e);
     }
 
     const dispatchID = e.currentTarget;
@@ -326,7 +333,7 @@ const SvgTouchableMixin = {
   ) {
     const { onResponderRelease } = this.props;
     if (onResponderRelease) {
-      return onResponderRelease(e);
+      onResponderRelease(e);
     }
     this.pressInLocation = null;
     this._receiveSignal(Signals.RESPONDER_RELEASE, e);
@@ -338,7 +345,7 @@ const SvgTouchableMixin = {
   ) {
     const { onResponderTerminate } = this.props;
     if (onResponderTerminate) {
-      return onResponderTerminate(e);
+      onResponderTerminate(e);
     }
     this.pressInLocation = null;
     this._receiveSignal(Signals.RESPONDER_TERMINATED, e);
@@ -350,7 +357,7 @@ const SvgTouchableMixin = {
   ) {
     const { onResponderMove } = this.props;
     if (onResponderMove) {
-      return onResponderMove(e);
+      onResponderMove(e);
     }
 
     const { positionOnActivate, dimensionsOnActivate } = this.state.touchable;
@@ -375,7 +382,7 @@ const SvgTouchableMixin = {
       pressExpandBottom += hitSlop.bottom || 0;
     }
 
-    const touch = extractSingleTouch(e.nativeEvent);
+    const touch = this._getTouch(e.nativeEvent);
     const pageX = touch && touch.pageX;
     const pageY = touch && touch.pageY;
 
@@ -483,10 +490,14 @@ const SvgTouchableMixin = {
     if (responderID == null) {
       return;
     }
+    // Mixin helpers are shared on the prototype, so the layout callback
+    // needs an explicit bound wrapper for the native measure call.
+    const handleQueryLayout: MeasureCallback = (l, t, w, h, globalX, globalY) =>
+      this._handleQueryLayout(l, t, w, h, globalX, globalY);
     if (isMeasurable(responderID)) {
-      responderID.measure(this._handleQueryLayout);
+      responderID.measure(handleQueryLayout);
     } else if (isMeasurable(this.root)) {
-      this.root.measure(this._handleQueryLayout);
+      this.root.measure(handleQueryLayout);
     }
   },
 
@@ -563,12 +574,41 @@ const SvgTouchableMixin = {
   },
 
   _savePressInLocation(this: TouchableInstance, e: GestureResponderEvent) {
-    const touch = extractSingleTouch(e.nativeEvent);
+    const nativeEvent = e.nativeEvent;
+    const changedTouches = nativeEvent.changedTouches;
+    // The touch that activated this responder is carried by
+    // changedTouches; recording its identifier lets simultaneous
+    // presses on sibling elements track their own finger.
+    const touch =
+      changedTouches && changedTouches.length > 0
+        ? changedTouches[0]
+        : extractSingleTouch(nativeEvent);
     const pageX = touch && touch.pageX;
     const pageY = touch && touch.pageY;
     const locationX = touch && touch.locationX;
     const locationY = touch && touch.locationY;
-    this.pressInLocation = { pageX, pageY, locationX, locationY };
+    const identifier = touch && touch.identifier;
+    this.pressInLocation = {
+      pageX,
+      pageY,
+      locationX,
+      locationY,
+      identifier,
+    };
+  },
+
+  _getTouch(this: TouchableInstance, nativeEvent: NativeTouchEvent) {
+    const identifier = this.pressInLocation?.identifier;
+    const touches = nativeEvent.touches;
+    if (identifier != null && touches) {
+      for (let i = 0; i < touches.length; i++) {
+        const touch = touches[i];
+        if (touch && touch.identifier === identifier) {
+          return touch;
+        }
+      }
+    }
+    return extractSingleTouch(nativeEvent);
   },
 
   _getDistanceBetweenPoints(
@@ -667,14 +707,33 @@ const touchKeys = Object.keys(SvgTouchableMixin) as Array<
   keyof typeof SvgTouchableMixin
 >;
 
-export default (target: { [x: string]: unknown; state: unknown }) => {
+export const mixinTouchableMethods = (prototype: {
+  [x: string]: unknown;
+}): void => {
   for (const key of touchKeys) {
     const val = SvgTouchableMixin[key];
-    if (typeof val === 'function') {
-      target[key] = val.bind(target);
-    } else {
-      target[key] = val;
-    }
+    prototype[key] = val;
+  }
+};
+
+const responderHandlerKeys = [
+  'touchableHandleStartShouldSetResponder',
+  'touchableHandleResponderTerminationRequest',
+  'touchableHandleResponderGrant',
+  'touchableHandleResponderMove',
+  'touchableHandleResponderRelease',
+  'touchableHandleResponderTerminate',
+] as const;
+
+export const isTouchableAttached = (target: { [x: string]: unknown }) =>
+  Object.prototype.hasOwnProperty.call(target, 'touchableHandleResponderGrant');
+
+export default (target: { [x: string]: unknown; state: unknown }) => {
+  for (const key of responderHandlerKeys) {
+    const val = SvgTouchableMixin[key];
+    target[key] = (
+      val as (this: TouchableInstance, e: GestureResponderEvent) => unknown
+    ).bind(target as unknown as TouchableInstance);
   }
   target.state = touchableGetInitialState();
 };

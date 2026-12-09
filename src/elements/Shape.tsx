@@ -1,6 +1,12 @@
 /* eslint-disable @typescript-eslint/no-var-requires */
 import { Component } from 'react';
-import SvgTouchableMixin from '../lib/SvgTouchableMixin';
+import SvgTouchableMixin, {
+  mixinTouchableMethods,
+} from '../lib/SvgTouchableMixin';
+import {
+  hasTouchableProperty,
+  type TouchableOnlyProps,
+} from '../lib/hasTouchableProperty';
 import extractBrush from '../lib/extract/extractBrush';
 import type { ColorValue, HostInstance } from 'react-native';
 import { findNodeHandle } from 'react-native';
@@ -249,7 +255,9 @@ export default class Shape<P> extends Component<P> {
   root: (Shape<P> & HostInstance) | null = null;
   constructor(props: Readonly<P> | P) {
     super(props);
-    SvgTouchableMixin(this);
+    if (hasTouchableProperty(props as TouchableOnlyProps)) {
+      SvgTouchableMixin(this);
+    }
   }
 
   refMethod: (instance: (Shape<P> & HostInstance) | null) => void = (
@@ -346,3 +354,4 @@ export default class Shape<P> extends Component<P> {
   };
 }
 Shape.prototype.ownerSVGElement = ownerSVGElement;
+mixinTouchableMethods(Shape.prototype);

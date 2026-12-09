@@ -10,7 +10,9 @@ import { prepare } from './utils/prepare';
 import { convertInt32ColorToRGBA } from './utils/convertInt32Color';
 import { getAttributeName, remeasure } from './utils';
 import { hasTouchableProperty } from './utils/hasProperty';
-import SvgTouchableMixin from '../lib/SvgTouchableMixin';
+import SvgTouchableMixin, {
+  mixinTouchableMethods,
+} from '../lib/SvgTouchableMixin';
 
 export class WebShape<
   P extends BaseProps = BaseProps,
@@ -120,3 +122,4 @@ export class WebShape<
     );
   }
 }
+mixinTouchableMethods(WebShape.prototype);

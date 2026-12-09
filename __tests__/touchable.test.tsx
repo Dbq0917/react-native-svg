@@ -1,8 +1,8 @@
 import renderer from 'react-test-renderer';
 import Svg, { Rect } from '../src';
 
-// Fake native ref: measure() reports a 100x100 view at page offset (0, 0).
-const createTarget = () => ({
+// Fake native ref: measure() reports a 100x100 view at the given page offset.
+const createTarget = (pageX = 0, pageY = 0) => ({
   measure: (
     callback: (
       x: number,
@@ -12,7 +12,7 @@ const createTarget = () => ({
       pageX: number,
       pageY: number
     ) => void
-  ) => callback(0, 0, 100, 100, 0, 0), // eslint-disable-line n/no-callback-literal
+  ) => callback(0, 0, 100, 100, pageX, pageY), // eslint-disable-line n/no-callback-literal
 });
 
 const createTouchEvent = (target: unknown, pageX = 50, pageY = 50) => ({
@@ -359,5 +359,162 @@ describe('touchable behavior of SVG elements', () => {
     });
     jest.advanceTimersByTime(1000);
     expect(onLongPress).not.toHaveBeenCalled();
+  });
+
+  test('attaches responder handlers for delayLongPress only', () => {
+    const { handlers, nodes } = renderRect({ delayLongPress: 200 });
+    expect(nodes).toHaveLength(1);
+    expect(typeof handlers.onResponderGrant).toBe('function');
+    expect(typeof handlers.onStartShouldSetResponder).toBe('function');
+  });
+
+  test('attaches responder handlers when touchable props arrive later', () => {
+    let tree!: renderer.ReactTestRenderer;
+    renderer.act(() => {
+      tree = renderer.create(
+        <Svg width="200" height="200">
+          <Rect x="0" y="0" width="100" height="100" />
+        </Svg>
+      );
+    });
+    renderer.act(() => {
+      tree.update(
+        <Svg width="200" height="200">
+          <Rect x="0" y="0" width="100" height="100" onPress={jest.fn()} />
+        </Svg>
+      );
+    });
+    const nodes = tree.root.findAll(
+      (node) =>
+        typeof node.type === 'string' &&
+        node.props.onStartShouldSetResponder != null
+    );
+    expect(nodes).toHaveLength(1);
+  });
+
+  test('chains user-supplied responder callbacks without swallowing press', () => {
+    const onPress = jest.fn();
+    const onPressIn = jest.fn();
+    const onResponderGrant = jest.fn();
+    const onResponderRelease = jest.fn();
+
+    const { handlers } = renderRect({
+      onPress,
+      onPressIn,
+      onResponderGrant,
+      onResponderRelease,
+    });
+    const target = createTarget();
+
+    handlers.onResponderGrant(createTouchEvent(target));
+    expect(onResponderGrant).toHaveBeenCalledTimes(1);
+    // The internal state machine must still run after the user callback.
+    expect(onPressIn).toHaveBeenCalledTimes(1);
+
+    handlers.onResponderRelease(createTouchEvent(target));
+    expect(onResponderRelease).toHaveBeenCalledTimes(1);
+    expect(onPress).toHaveBeenCalledTimes(1);
+  });
+
+  test('tracks simultaneous presses on sibling elements independently', () => {
+    const onPressA = jest.fn();
+    const onPressB = jest.fn();
+    const onPressOutA = jest.fn();
+
+    let tree!: renderer.ReactTestRenderer;
+    renderer.act(() => {
+      tree = renderer.create(
+        <Svg width="200" height="200">
+          <Rect
+            x="0"
+            y="0"
+            width="100"
+            height="100"
+            onPress={onPressA}
+            onPressOut={onPressOutA}
+          />
+          <Rect x="0" y="100" width="100" height="100" onPress={onPressB} />
+        </Svg>
+      );
+    });
+    const nodes = tree.root.findAll(
+      (node) =>
+        typeof node.type === 'string' &&
+        node.props.onStartShouldSetResponder != null
+    );
+    expect(nodes).toHaveLength(2);
+    const [handlersA, handlersB] = nodes.map((node) => node.props as Handlers);
+
+    const targetA = createTarget(0, 0);
+    const targetB = createTarget(0, 100);
+    const touch1 = {
+      pageX: 50,
+      pageY: 50,
+      locationX: 50,
+      locationY: 50,
+      identifier: 1,
+      target: targetA,
+      timestamp: 100,
+    };
+    const touch2 = {
+      pageX: 50,
+      pageY: 150,
+      locationX: 50,
+      locationY: 50,
+      identifier: 2,
+      target: targetB,
+      timestamp: 101,
+    };
+    const grantEvent = (target: unknown, touch: object, touches: object[]) => ({
+      persist: jest.fn(),
+      currentTarget: target,
+      nativeEvent: {
+        ...touch,
+        target,
+        touches,
+        changedTouches: [touch],
+      },
+    });
+    const moveEvent = (target: unknown, touches: object[]) => ({
+      persist: jest.fn(),
+      currentTarget: target,
+      nativeEvent: {
+        pageX: 0,
+        pageY: 0,
+        locationX: 0,
+        locationY: 0,
+        identifier: 0,
+        target,
+        timestamp: 200,
+        touches,
+        changedTouches: [],
+      },
+    });
+
+    handlersA.onResponderGrant(grantEvent(targetA, touch1, [touch1]));
+    handlersB.onResponderGrant(grantEvent(targetB, touch2, [touch1, touch2]));
+
+    // Finger 1 slides far away while finger 2 stays put. Element B must
+    // follow its own finger (identifier 2) instead of touches[0].
+    const movedTouch1 = { ...touch1, pageX: 500, pageY: 500 };
+    handlersB.onResponderMove(moveEvent(targetB, [movedTouch1, touch2]));
+
+    // Element A follows identifier 1, which did leave its press rect.
+    handlersA.onResponderMove(moveEvent(targetA, [movedTouch1, touch2]));
+    expect(onPressOutA).toHaveBeenCalledTimes(1);
+
+    // Release B with its own finger still inside: press fires on B only.
+    handlersB.onResponderRelease({
+      persist: jest.fn(),
+      currentTarget: targetB,
+      nativeEvent: {
+        ...touch2,
+        target: targetB,
+        touches: [],
+        changedTouches: [touch2],
+      },
+    });
+    expect(onPressB).toHaveBeenCalledTimes(1);
+    expect(onPressA).not.toHaveBeenCalled();
   });
 });

@@ -42,7 +42,9 @@ export function remeasure(this: any) {
   if (tag === null) {
     return;
   }
-  measureLayout(tag, this._handleQueryLayout);
+  // The press state machine lives on the shared prototype, so the
+  // layout callback is wrapped to keep the instance as `this`.
+  measureLayout(tag, (...args: unknown[]) => this._handleQueryLayout(...args));
 }
 
 /* Taken from here: https://gist.github.com/jennyknuth/222825e315d45a738ed9d6e04c7a88d0 */

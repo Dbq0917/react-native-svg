@@ -4,6 +4,11 @@ import type {
   ResponderInstanceProps,
   ResponderProps,
 } from './types';
+import SvgTouchableMixin, { isTouchableAttached } from '../SvgTouchableMixin';
+import {
+  hasTouchableProperty,
+  type TouchableOnlyProps,
+} from '../hasTouchableProperty';
 
 const responderKeys = Object.keys(PanResponder.create({}).panHandlers);
 const numResponderKeys = responderKeys.length;
@@ -12,19 +17,9 @@ export default function extractResponder(
   o: extractedProps,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   props: { [x: string]: any } & ResponderProps,
-  ref: ResponderInstanceProps,
+  ref: ResponderInstanceProps
 ) {
-  const {
-    onPress,
-    disabled,
-    onPressIn,
-    onPressOut,
-    onLongPress,
-    delayPressIn,
-    delayPressOut,
-    delayLongPress,
-    pointerEvents,
-  } = props;
+  const { pointerEvents } = props;
 
   let responsible = false;
   for (let i = 0; i < numResponderKeys; i++) {
@@ -40,17 +35,14 @@ export default function extractResponder(
     o.pointerEvents = pointerEvents;
   }
 
-  const hasTouchableProperty =
-    disabled != null ||
-    onPress ||
-    onPressIn ||
-    onPressOut ||
-    onLongPress ||
-    delayPressIn ||
-    delayPressOut ||
-    delayLongPress;
+  const touchable = hasTouchableProperty(props as TouchableOnlyProps);
 
-  if (hasTouchableProperty) {
+  if (touchable) {
+    if (!isTouchableAttached(ref)) {
+      // The element received touchable props after construction; attach
+      // the per-instance state and bound responder callbacks lazily.
+      SvgTouchableMixin(ref as ResponderInstanceProps & { state: unknown });
+    }
     responsible = true;
     o.onResponderMove = ref.touchableHandleResponderMove;
     o.onResponderGrant = ref.touchableHandleResponderGrant;
